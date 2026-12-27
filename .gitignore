@@ -10,11 +10,6 @@ proxies.txt
 live-*.txt
 received_mail/
 
-# Unrelated / legacy local-only modules (not part of this project)
-fivesim/captcha_solver.py
-fivesim/proxy_forwarder.py
-fivesim/mail_sink.py
-
 # Python
 __pycache__/
 *.py[cod]
