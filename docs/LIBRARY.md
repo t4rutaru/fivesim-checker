@@ -1,10 +1,11 @@
 # `fivesim` Python Library Reference
 
-Library and CLI for checking 5sim.net accounts. Login uses 5sim's web API
-with Cloudflare Turnstile solved by [cfsolve](https://github.com/fellio/cfsolve)
-(`bin/cf-solve.exe`).
+Library and CLI for checking 5sim.net accounts, browsing prices, buying numbers
+and managing orders. Authentication can use a 5sim API key (`Authorization: Bearer`)
+or 5sim's web login with Cloudflare Turnstile solved by
+[cfsolve](https://github.com/fellio/cfsolve) (`bin/cf-solve.exe`).
 
-- Version: `fivesim.__version__ == "1.0.0"`
+- Version: `fivesim.__version__ == "1.1.0"`
 - Required dependency: `requests>=2.31.0`
 
 ---
@@ -26,6 +27,7 @@ Loaded automatically by the CLI entry points via `load_dotenv()` from
 
 | Variable | Default / `.env` | Used by |
 |---|---|---|
+| `FIVESIM_API_KEY` | empty | API-key authentication (skips email login/Turnstile) |
 | `FIVESIM_ACCOUNTS_FILE` | `accounts.txt` (see `.env.example`) | `check` when no positional argument |
 | `FIVESIM_THREADS` | `2` | `check --threads` |
 | `FIVESIM_DELAY` | `3` | jittered delay between accounts per thread |
@@ -42,6 +44,9 @@ Loaded automatically by the CLI entry points via `load_dotenv()` from
 | `FIVESIM_USE_CACHE` | `true` | try cached session before login |
 | `FIVESIM_LIMIT` | empty | check only first N valid accounts |
 | `FIVESIM_CACHE_ONLY` | `false` | check only accounts that have a cached session |
+| `FIVESIM_BUY_CATEGORY` | `activation` | default `buy --category` |
+| `FIVESIM_SMS_POLL_INTERVAL` | `3` | seconds between SMS polls |
+| `FIVESIM_WAIT_SMS_TIMEOUT` | `120` | default `order --action wait` timeout |
 | `FIVESIM_PROXY_TEST_THREADS` | `5` | threads for `proxy-test` |
 
 Helpers exported: `load_dotenv`, `parse_dotenv`, `find_dotenv`, `env_str`,
@@ -52,13 +57,17 @@ Helpers exported: `load_dotenv`, `parse_dotenv`, `find_dotenv`, `env_str`,
 ## Quick start
 
 ```python
-from fivesim import check_account, check_accounts
+from fivesim import check_account, check_accounts, FiveSimClient
 
-# one account
+# one account (email/password login)
 r = check_account("user@example.com", "password")
 print(r["ok"], r["status"], r.get("balance"), r.get("rating"))
 
-# a file (uses session cache by default)
+# one account with an API key (no Turnstile)
+r = check_account("", "", api_key="your-key")
+print(r["ok"], r["status"], r.get("balance"))
+
+# a file (uses session cache by default in email/password mode)
 results = check_accounts(
     "accounts.txt",
     threads=2,
@@ -67,10 +76,20 @@ results = check_accounts(
 ```
 
 ```powershell
+python -u fivesim.py countries --search indonesia
+python -u fivesim.py prices google --limit 5
 python -u fivesim.py check --limit 5
-python -u fivesim.py check --threads 2
+python -u fivesim.py check --api-key your-key
+python -u fivesim.py check accounts.txt --threads 2
+python -u fivesim.py profile --api-key your-key
+python -u fivesim.py orders --api-key your-key --limit 10
+python -u fivesim.py order --api-key your-key 1000000000 --action wait
+python -u fivesim.py buy --api-key your-key --service google --mode smart --dry-run
 python -u fivesim.py proxy-test proxies.txt
 ```
+
+See [FEATURE_ANALYSIS.md](FEATURE_ANALYSIS.md) for the 5sim capability comparison and
+[README.md](../README.md) for the command-by-command guide.
 
 ---
 
@@ -85,7 +104,8 @@ python -u fivesim.py proxy-test proxies.txt
 | turnstile | `default_cfsolve_path`, `cfsolve_available`, `solve_turnstile` |
 | client | `FiveSimClient`, `requests_proxies` |
 | checker | `FiveSimChecker`, `check_account`, `check_accounts`, `load_session_cache`, `write_session_cache` |
-| buyer | `highest_rate`, `flatten_prices`, `smart_sort_key`, `choose_smart_offers`, `smart_buy`, `login_with_cache`, `print_order` |
+| buyer / orders | `highest_rate`, `flatten_prices`, `smart_sort_key`, `choose_smart_offers`, `smart_buy`, `login_with_cache`, `print_order`, `wait_for_order` |
+| catalog | `normalize_countries`, `normalize_products`, `filter_products`, `select_price_offers` |
 | CLI / metadata | `main`, `__version__` |
 
 ---
@@ -96,9 +116,12 @@ python -u fivesim.py proxy-test proxies.txt
 FiveSimClient(
     proxy=None, *, cfsolve_path=None, timeout=30,
     turnstile_wait=40, cfsolve_timeout=120,
-    session=None, user_agent=None, base_url=None,
+    session=None, user_agent=None, base_url=None, api_key=None,
 )
 ```
+
+When `api_key` is set, authenticated requests send
+`Authorization: Bearer <api_key>` and no CSRF/Turnstile/login is needed.
 
 Methods:
 
@@ -110,9 +133,13 @@ Methods:
 | `profile(jwt=None)` | `dict` | `GET /v1/user/profile` with session cookies + `5sim-jwt` cookie + `X-XSRF-TOKEN`; raises `ProfileError` or `RateLimitError` |
 | `orders(jwt=None, *, category='activation', limit=None, offset=None, order=None, reverse=None)` | `dict` | `GET /v1/user/orders?category=...`; **`category` is required** (`activation` or `hosting`). Returns `{"Data": [...], "ProductNames": ..., "Statuses": ..., "Total": ...}` |
 | `logout(jwt=None)` | `int` | `GET /v1/user/logout`, returns HTTP status |
-| `guest_prices(product)` | `dict` | `GET /v1/guest/prices?product=<product>` — nested `{product: {country: {operator: {cost, count, rate...}}}}` |
+| `guest_prices(product=None, country=None)` | `dict` | `GET /v1/guest/prices` with optional filters — `{product: {country: {operator: {cost, count, rate...}}}}`, or country-first when filtered by country |
 | `guest_products(country='any', operator='any')` | `dict` | `GET /v1/guest/products/<country>/<operator>` |
-| `buy_activation(service, country='any', operator='any', *, forwarding=None, number=None, reuse=None, voice=None, max_price=None, ref=None)` | `dict \| str` | `GET /v1/user/buy/activation/<country>/<operator>/<service>`; returns order dict, or plain text such as `"no free phones"`; raises `BuyError` on HTTP error |
+| `guest_countries()` | `dict` | `GET /v1/guest/countries` — countries, ISO, prefixes and operators |
+| `max_prices()` | `list \| str` | `GET /v1/user/max-prices` |
+| `buy_number(category, service, country='any', operator='any', *, forwarding=None, number=None, reuse=None, voice=None, max_price=None, ref=None)` | `dict \| str` | `GET /v1/user/buy/<category>/<country>/<operator>/<service>`; `category` is `activation` or `hosting`; returns order dict or plain text such as `"no free phones"`; raises `BuyError` on HTTP error |
+| `buy_activation(service, country='any', operator='any', *, forwarding=None, number=None, reuse=None, voice=None, max_price=None, ref=None)` | `dict \| str` | Wrapper for `buy_number('activation', ...)` |
+| `buy_hosting(service, country='any', operator='any', *, ref=None)` | `dict \| str` | Wrapper for `buy_number('hosting', ...)` |
 | `check_order(order_id)` | `dict \| str` | `GET /v1/user/check/<id>` |
 | `finish_order(order_id)` | `dict \| str` | `GET /v1/user/finish/<id>` |
 | `cancel_order(order_id)` | `dict \| str` | `GET /v1/user/cancel/<id>` |
@@ -185,7 +212,7 @@ and libclang 18.1.1.
 
 ## `fivesim.checker` — account checking
 
-### `check_account(email, password, *, proxy=None, cfsolve_path=None, turnstile_wait=40, cfsolve_timeout=120, timeout=30, on_result=None, token_cache=None, use_cache=True) -> dict`
+### `check_account(email, password, *, proxy=None, cfsolve_path=None, turnstile_wait=40, cfsolve_timeout=120, timeout=30, on_result=None, token_cache=None, use_cache=True, api_key=None) -> dict`
 
 Result dict:
 
@@ -218,9 +245,12 @@ Result dict:
 ```
 
 Failure statuses: `invalid_credentials`, `rate_limited`, `turnstile_failed`,
-`profile_failed`, `login_failed`, `error`.
+`profile_failed`, `login_failed`, `invalid_api_key`, `error`.
 
-### `check_accounts(accounts, *, threads=1, proxy=None, proxy_file=None, output_file=False, on_result=None, cfsolve_path=None, turnstile_wait=40, cfsolve_timeout=120, timeout=30, delay=0.0, rate_limit_wait=60, max_retries=2, token_cache=None, use_cache=True, limit=None, cache_only=False) -> list[dict]`
+With `api_key` set, the client skips CSRF/Turnstile/login and the session cache,
+and the result has `source == "api_key"`, `token == None`.
+
+### `check_accounts(accounts, *, threads=1, proxy=None, proxy_file=None, output_file=False, on_result=None, cfsolve_path=None, turnstile_wait=40, cfsolve_timeout=120, timeout=30, delay=0.0, rate_limit_wait=60, max_retries=2, token_cache=None, use_cache=True, limit=None, cache_only=False, api_key=None) -> list[dict]`
 
 `accounts` accepts:
 
@@ -262,7 +292,7 @@ Usable as a context manager.
 | `smart_sort_key(offer)` | `tuple` | sort key: `highest_rate` desc, `price` asc, `count` desc |
 | `choose_smart_offers(prices, service, *, country=None, operator=None, max_price=None, balance=None, skip_zero=True, require_rate=False)` | `list[dict]` | filters offers by optional `country` / `operator`, `max_price`, `balance` and returns them in Smart Buy order |
 | `smart_buy(client, service, *, country=None, operator=None, max_price=None, balance=None, max_failures=4, retry_delay=1.0, dry_run=False, buy_kwargs=None)` | `dict` | runs Smart Buy: fetches prices, picks offers, buys the first successful one. Result: `{service, balance, offers, offer, order, purchased, attempts}` |
-| `login_with_cache(email, password, *, proxy=None, cfsolve_path=None, timeout=30, turnstile_wait=40, cfsolve_timeout=120, token_cache=None, use_cache=True)` | `(client, profile, used_cache)` | reuses the cached session if `/v1/user/profile` works, else logs in and updates cache |
+| `login_with_cache(email, password, *, api_key=None, proxy=None, cfsolve_path=None, timeout=30, turnstile_wait=40, cfsolve_timeout=120, token_cache=None, use_cache=True)` | `(client, profile, used_cache)` | with `api_key`, authenticates directly; otherwise reuses the cached session if `/v1/user/profile` works, else logs in and updates cache |
 | `print_order(order)` | `None` | prints order fields + raw response |
 
 ### Smart Buy algorithm (matches 5sim's own UI)
@@ -281,21 +311,34 @@ Usable as a context manager.
 ```python
 from fivesim import FiveSimClient, choose_smart_offers, smart_buy, login_with_cache
 
-# Manual Buy
-client, profile, used_cache = login_with_cache("user@example.com", "password")
+# Manual Buy with an API key
+client, profile, used_cache = login_with_cache(
+    "", "", api_key="your-key")
 order = client.buy_activation("google", country="philippines", operator="virtual66")
 print(order["id"], order["phone"])
 
+# Hosting number
+hosting = client.buy_hosting("1day", country="any", operator="any")
+
+# Order management
+current = client.check_order(order["id"])
+client.finish_order(order["id"])
+client.cancel_order(order["id"])
+client.ban_order(order["id"])
+reused = client.reuse_number("google", order["phone"])
+history = client.orders(category="activation", limit=10)
+
 # Smart Buy
-client, profile, used_cache = login_with_cache("user@example.com", "password")
 result = smart_buy(client, "google", max_price=0.08)
 print(result["offer"], result["order"])
 
-# Dry run / inspect candidates
-client = FiveSimClient()
-prices = client.guest_prices("google")
+# Dry run / inspect candidates (public, no key needed)
+public = FiveSimClient()
+prices = public.guest_prices(product="google", country="canada")
 offers = choose_smart_offers(prices, "google", country="canada", max_price=0.2)
 print(offers[:3])
+countries = public.guest_countries()
+products = public.guest_products("indonesia", "any")
 ```
 
 ### Manual Buy request / response
@@ -343,17 +386,52 @@ Errors observed:
 
 ```powershell
 python fivesim.py buy --account 'email:password' --service google --mode smart
+python fivesim.py buy --api-key your-key --service google --mode smart
 python fivesim.py buy --account 'email:password' --service google --mode manual --country philippines --operator virtual66
-python fivesim.py buy --account 'email:password' --service google --mode smart --max-price 0.08 --dry-run
-python fivesim.py buy --account 'email:password' --service google --mode smart --wait-sms 60
+python fivesim.py buy --api-key your-key --service google --mode smart --max-price 0.08 --dry-run
+python fivesim.py buy --api-key your-key --service google --mode smart --wait-sms 60 --poll-interval 3
+python fivesim.py buy --api-key your-key --service 1day --mode manual --category hosting
 ```
 
-Options: `--account` (or `--email` + `--password`), `--service`/`--product`
-(required), `--mode {manual,smart}` (default manual), `--country`,
-`--operator`, `--max-price`, `--forwarding`, `--voice`, `--reuse`, `--number`,
-`--ref`, `--dry-run`, `--wait-sms SECONDS`, plus the same `--proxy`,
-`--cfsolve-path`, `--turnstile-wait`, `--cfsolve-timeout`, `--timeout`,
+Options: `--account` (or `--email` + `--password`), `--api-key`,
+`--service`/`--product` (required), `--category {activation,hosting}` (default
+`activation`), `--mode {manual,smart}` (default manual), `--country`, `--operator`,
+`--max-price`, `--forwarding`, `--voice`, `--reuse`, `--number`, `--ref`,
+`--dry-run`, `--wait-sms SECONDS`, `--poll-interval SECONDS`, plus the same
+`--proxy`, `--cfsolve-path`, `--turnstile-wait`, `--cfsolve-timeout`, `--timeout`,
 `--token-cache`, `--no-cache` options as `check`.
+
+### Order-management CLI
+
+```powershell
+python fivesim.py profile --api-key your-key
+python fivesim.py orders --api-key your-key --limit 10 --category activation
+python fivesim.py order --api-key your-key 1000000000 --action check
+python fivesim.py order --api-key your-key 1000000000 --action wait --wait-timeout 120
+python fivesim.py order --api-key your-key 1000000000 --action finish
+python fivesim.py order --api-key your-key 1000000000 --action cancel
+python fivesim.py order --api-key your-key 1000000000 --action ban
+python fivesim.py reuse --api-key your-key --service google --phone +10000000000
+python fivesim.py max-prices --api-key your-key
+```
+
+`wait_for_order(client, order_id, timeout=60, interval=3.0, on_update=None)`
+polls until an SMS arrives, the order reaches a terminal status (`TIMEOUT`,
+`CANCELED`, `FINISHED`, `BANNED`, `ERROR`) or the timeout expires; it pauses
+10 seconds on rate limits and returns the latest order dict (or `None` on failure).
+
+### Public catalog CLI
+
+```powershell
+python fivesim.py countries --search indonesia
+python fivesim.py products --country indonesia --operator any --search google
+python fivesim.py prices google --country indonesia --min-rate 20 --max-price 0.2 --limit 10
+```
+
+Catalog helpers exported by `fivesim`:
+`normalize_countries(raw)`, `normalize_products(raw)`,
+`filter_products(products, category=None, search=None, min_qty=0)`,
+`select_price_offers(prices, service, country=None, operator=None, max_price=None, min_rate=0.0)`.
 
 ### Example Smart Buy output
 

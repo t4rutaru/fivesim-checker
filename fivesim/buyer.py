@@ -19,16 +19,16 @@ CLI examples:
 """
 
 import argparse
-import json
 import sys
 import time
 
 import requests
 
+from .auth_cli import add_auth_arguments, resolve_credentials
 from .checker import load_session_cache, write_session_cache
 from .client import FiveSimClient
 from .constants import TOKEN_CACHE
-from .env import load_dotenv, env_str, env_int, env_bool
+from .env import load_dotenv, env_int, env_str
 from .errors import (
     BuyError,
     FiveSimError,
@@ -37,6 +37,7 @@ from .errors import (
     TurnstileError,
 )
 from .log_utils import log, set_log_context
+from .order_utils import print_order, wait_for_order
 
 RATE_FIELDS = ('rate', 'rate1', 'rate3', 'rate24', 'rate72', 'rate168',
                 'rate720')
@@ -61,6 +62,18 @@ def flatten_prices(prices, service=None, *, country=None, operator=None,
     offers = []
     if not isinstance(prices, dict):
         return offers
+    if (service and service not in prices
+            and any(isinstance(v, dict) and service in v
+                    for v in prices.values())):
+        # 5sim returns {country: {product: {operator: info}}} when the
+        # request was filtered by country; normalize to product-first.
+        normalized = {}
+        for country_name, country_products in prices.items():
+            if not isinstance(country_products, dict):
+                continue
+            for product_name, operators in country_products.items():
+                normalized.setdefault(product_name, {})[country_name] = operators
+        prices = normalized
     if service and service in prices and isinstance(prices[service], dict):
         products = {service: prices[service]}
     else:
@@ -202,16 +215,26 @@ def smart_buy(client, service, *, country=None, operator=None, max_price=None,
 
 # ------------------------------------------------------- authenticated client
 
-def login_with_cache(email, password, *, proxy=None, cfsolve_path=None,
-                      timeout=30, turnstile_wait=40, cfsolve_timeout=120,
-                      token_cache=None, use_cache=True):
+def login_with_cache(email, password, *, api_key=None, proxy=None,
+                      cfsolve_path=None, timeout=30, turnstile_wait=40,
+                      cfsolve_timeout=120, token_cache=None, use_cache=True):
     """Return (client, profile, used_cache).
 
-    Tries the cached session in the token cache first (profile only, no
-    Turnstile); falls back to a full login.
+    With ``api_key`` the client authenticates directly with the 5sim API
+    key (no Turnstile, no cache). Otherwise tries the cached session first
+    (profile only, no Turnstile) and falls back to a full web login.
     """
+    if api_key:
+        client = FiveSimClient(
+            proxy=proxy, cfsolve_path=cfsolve_path, timeout=timeout,
+            turnstile_wait=turnstile_wait, cfsolve_timeout=cfsolve_timeout,
+            api_key=api_key)
+        profile = client.profile()
+        log("  [API KEY] authenticated with 5sim API key")
+        return client, profile, False
+
     cache_path = token_cache or TOKEN_CACHE
-    if use_cache:
+    if use_cache and email:
         cache = load_session_cache(cache_path)
         entry = cache.get(email.lower())
         if entry and entry.get('token') and entry.get('cookies'):
@@ -237,7 +260,7 @@ def login_with_cache(email, password, *, proxy=None, cfsolve_path=None,
         turnstile_wait=turnstile_wait, cfsolve_timeout=cfsolve_timeout)
     client.login(email, password)
     profile = client.profile()
-    if use_cache:
+    if use_cache and email:
         cache = load_session_cache(cache_path)
         cache[email.lower()] = {
             'token': client.jwt,
@@ -249,20 +272,6 @@ def login_with_cache(email, password, *, proxy=None, cfsolve_path=None,
 
 
 # ---------------------------------------------------------------- CLI
-
-def print_order(order):
-    if not isinstance(order, dict):
-        log(f"RESPONSE (text): {order}")
-        return
-    log("ORDER:")
-    for key in ('id', 'phone', 'product', 'country', 'operator', 'price',
-                'status', 'expires', 'created_at', 'forwarding',
-                'forwarding_number'):
-        if key in order:
-            log(f"  {key}: {order.get(key)}")
-    if order.get('sms'):
-        log(f"  sms: {json.dumps(order.get('sms'), ensure_ascii=False)}")
-    log("RAW RESPONSE: " + json.dumps(order, ensure_ascii=False))
 
 
 def _build_manual_query(args):
@@ -287,13 +296,14 @@ def main(argv=None):
     set_log_context('buy')
     parser = argparse.ArgumentParser(
         description='Buy a 5sim number (Manual Buy or Smart Buy).')
-    parser.add_argument('--account', default=None,
-                        help='email:password of the 5sim account')
-    parser.add_argument('--email', default=None, help='5sim account email')
-    parser.add_argument('--password', default=None,
-                        help='5sim account password')
+    add_auth_arguments(parser)
     parser.add_argument('--service', '--product', dest='service', required=True,
                         help='service/product id, e.g. google')
+    parser.add_argument(
+        '--category', choices=('activation', 'hosting'),
+        default=env_str('FIVESIM_BUY_CATEGORY', 'activation'),
+        help='product category (default: activation; smart mode only '
+             'supports activation)')
     parser.add_argument('--mode', choices=('manual', 'smart'), default='manual',
                         help='manual = buy exact country/operator/service; '
                              'smart = fetch guest prices and pick the best '
@@ -307,13 +317,13 @@ def main(argv=None):
     parser.add_argument('--max-price', type=float, default=None,
                         help='maximum price to pay (both modes)')
     parser.add_argument('--forwarding', action='store_true',
-                        help='request call forwarding (manual buy)')
+                        help='request call forwarding (activation only)')
     parser.add_argument('--voice', action='store_true',
-                        help='request voice call purchase (manual buy)')
+                        help='request voice call purchase (activation only)')
     parser.add_argument('--reuse', action='store_true',
-                        help='request a reuse-capable number (manual buy)')
+                        help='request a reuse-capable number (activation only)')
     parser.add_argument('--number', default=None,
-                        help='forwarding number (manual buy)')
+                        help='forwarding number (activation only)')
     parser.add_argument('--ref', default=None,
                         help='optional referral parameter')
     parser.add_argument('--dry-run', action='store_true',
@@ -321,44 +331,22 @@ def main(argv=None):
                              'purchasing')
     parser.add_argument('--wait-sms', type=int, default=0,
                         help='after buying, poll /v1/user/check/{id} for N '
-                             'seconds waiting for SMS (default: 0)')
-    parser.add_argument('--proxy', default=env_str('FIVESIM_PROXY'),
-                        help='optional proxy URL for 5sim requests')
-    parser.add_argument('--cfsolve-path',
-                        default=env_str('FIVESIM_CFSOLVE_PATH'),
-                        help='path to cf-solve.exe')
-    parser.add_argument('--turnstile-wait', type=int,
-                        default=env_int('FIVESIM_TURNSTILE_WAIT', 40),
-                        help='--wait seconds passed to cfsolve')
-    parser.add_argument('--cfsolve-timeout', type=int,
-                        default=env_int('FIVESIM_CFSOLVE_TIMEOUT', 120),
-                        help='hard timeout for one cfsolve run')
-    parser.add_argument('--timeout', type=int,
-                        default=env_int('FIVESIM_HTTP_TIMEOUT', 30),
-                        help='HTTP timeout in seconds')
-    parser.add_argument('--token-cache',
-                        default=env_str('FIVESIM_TOKEN_CACHE', TOKEN_CACHE),
-                        help='session cache JSON')
-    parser.add_argument('--no-cache', dest='use_cache',
-                        action='store_false',
-                        default=env_bool('FIVESIM_USE_CACHE', True),
-                        help='ignore cached session and log in again')
+                             'seconds waiting for an SMS (default: 0)')
+    parser.add_argument(
+        '--poll-interval', type=float,
+        default=env_int('FIVESIM_SMS_POLL_INTERVAL', 3),
+        help='seconds between SMS polls while waiting (default: 3)')
     args = parser.parse_args(argv)
 
-    email = args.email
-    password = args.password
-    if args.account:
-        if ':' not in args.account:
-            log("[!] --account must be email:password")
-            sys.exit(1)
-        email, password = args.account.split(':', 1)
-    if not email or not password:
-        log("[!] provide --account email:password or --email and --password")
+    try:
+        email, password = resolve_credentials(args)
+    except ValueError as e:
+        log(f"[!] {e}")
         sys.exit(1)
 
     try:
         client, profile, used_cache = login_with_cache(
-            email, password, proxy=args.proxy,
+            email, password, api_key=args.api_key, proxy=args.proxy,
             cfsolve_path=args.cfsolve_path, timeout=args.timeout,
             turnstile_wait=args.turnstile_wait,
             cfsolve_timeout=args.cfsolve_timeout,
@@ -370,18 +358,29 @@ def main(argv=None):
         log(f"[!] login failed: {e}")
         sys.exit(1)
 
-    log(f"[*] Account: {email} | user id: {profile.get('id')} | "
-        f"balance: {profile.get('balance')} | "
-        f"session: {'cache' if used_cache else 'login'}")
+    auth_source = ('api-key' if args.api_key
+                    else ('cache' if used_cache else 'login'))
+    log(f"[*] Account: {email or 'API key'} | user id: {profile.get('id')} | "
+        f"balance: {profile.get('balance')} | session: {auth_source}")
 
-    buy_kwargs = {
-        'forwarding': True if args.forwarding else None,
-        'voice': True if args.voice else None,
-        'reuse': True if args.reuse else None,
-        'number': args.number,
-        'max_price': args.max_price,
-        'ref': args.ref,
-    }
+    if args.mode == 'smart' and args.category != 'activation':
+        log("[!] Smart Buy supports activation products only; use "
+            "--mode manual --category hosting")
+        sys.exit(1)
+
+    buy_kwargs = {'ref': args.ref}
+    if args.category == 'activation':
+        buy_kwargs.update({
+            'forwarding': True if args.forwarding else None,
+            'voice': True if args.voice else None,
+            'reuse': True if args.reuse else None,
+            'number': args.number,
+            'max_price': args.max_price,
+        })
+    elif args.forwarding or args.voice or args.reuse or args.number:
+        log("[!] --forwarding/--voice/--reuse/--number are only supported "
+            "for --category activation")
+        sys.exit(1)
     buy_kwargs = {k: v for k, v in buy_kwargs.items() if v is not None}
 
     try:
@@ -420,14 +419,14 @@ def main(argv=None):
             query = _build_manual_query(args)
             qs = ('?' + '&'.join(f'{k}={v}' for k, v in query.items())
                   if query else '')
-            url = (f'{client.base_url}/v1/user/buy/activation/'
+            url = (f'{client.base_url}/v1/user/buy/{args.category}/'
                    f'{country}/{operator}/{args.service}{qs}')
             log(f"[*] Manual Buy request: GET {url}")
             if args.dry_run:
                 log(f"[*] DRY RUN: account balance={profile.get('balance')}")
                 sys.exit(0)
-            order = client.buy_activation(
-                args.service, country, operator, **buy_kwargs)
+            order = client.buy_number(
+                args.category, args.service, country, operator, **buy_kwargs)
     except RateLimitError as e:
         log(f"[!] rate limited: {e}")
         sys.exit(1)
@@ -441,25 +440,12 @@ def main(argv=None):
         sys.exit(1)
 
     if args.wait_sms and args.wait_sms > 0:
-        deadline = time.time() + args.wait_sms
-        current = order
-        while time.time() < deadline:
-            if isinstance(current, dict) and current.get('sms'):
-                break
-            time.sleep(3)
-            try:
-                current = client.check_order(order['id'])
-            except RateLimitError as e:
-                log(f"  [GATE] rate limited while checking order: {e}")
-                time.sleep(10)
-                continue
-            except FiveSimError as e:
-                log(f"  [!] check_order failed: {e}")
-                break
-            if isinstance(current, dict) and current.get('sms'):
-                break
+        log(f"[*] Waiting up to {args.wait_sms}s for an SMS...")
+        current = wait_for_order(
+            client, order['id'], timeout=args.wait_sms,
+            interval=args.poll_interval)
         log("[*] Final order status:")
-        print_order(current)
+        print_order(current if current is not None else order)
 
 
 if __name__ == '__main__':

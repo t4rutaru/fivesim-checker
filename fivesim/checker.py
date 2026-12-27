@@ -76,7 +76,7 @@ class FiveSimChecker:
                  on_result=None, cfsolve_path=None, turnstile_wait=40,
                  cfsolve_timeout=120, timeout=30, delay=0.0,
                  rate_limit_wait=60, max_retries=2, token_cache=None,
-                 use_cache=True, limit=None, cache_only=False):
+                 use_cache=True, limit=None, cache_only=False, api_key=None):
         self.credentials_file = credentials_file
         self.credentials = credentials
         self.threads = threads
@@ -95,6 +95,7 @@ class FiveSimChecker:
         self.use_cache = use_cache
         self.limit = limit
         self.cache_only = cache_only
+        self.api_key = (str(api_key).strip() if api_key else '') or None
 
         self.lock = threading.Lock()
         self.results = []
@@ -261,14 +262,15 @@ class FiveSimChecker:
         client = FiveSimClient(
             proxy=proxy, cfsolve_path=self.cfsolve_path,
             timeout=self.timeout, turnstile_wait=self.turnstile_wait,
-            cfsolve_timeout=self.cfsolve_timeout, session=session)
+            cfsolve_timeout=self.cfsolve_timeout, session=session,
+            api_key=self.api_key)
         if cached is not None:
             client.restore_session(cached.get('token'),
                                     cached.get('cookies') or {})
         return client
 
     def _cached_session(self, email):
-        if not self.use_cache:
+        if self.api_key or not self.use_cache:
             return None
         entry = self._session_cache.get(email.lower())
         if isinstance(entry, dict) and entry.get('token') and entry.get('cookies'):
@@ -276,7 +278,7 @@ class FiveSimChecker:
         return None
 
     def _save_session(self, email, client):
-        if not self.use_cache:
+        if self.api_key or not self.use_cache:
             return
         exported = client.export_session()
         entry = {
@@ -341,6 +343,32 @@ class FiveSimChecker:
             'source': None, 'error': None, 'http_status': None,
             'code': None, 'elapsed': 0.0,
         }
+
+        # 0) API key mode: no login / Turnstile / cache needed
+        if self.api_key:
+            self._wait_for_gate()
+            client = self._make_client(proxy)
+            try:
+                profile = client.profile()
+            except RateLimitError as e:
+                self._record_rate_limit(e.retry_after)
+                self._fail(result, 'rate_limited', str(e), e.status,
+                            'rate_limited')
+            except ProfileError as e:
+                if e.status in (401, 403):
+                    self._fail(result, 'invalid_api_key', str(e), e.status,
+                                'invalid_api_key')
+                else:
+                    self._fail(result, 'profile_failed', str(e), e.status,
+                                'profile_failed')
+            except Exception as e:
+                self._fail(result, 'error', f'{type(e).__name__}: {e}')
+            else:
+                result['email'] = profile.get('email') or email or 'api-key'
+                self._clear_rate_limit()
+                self._fill_working(result, profile, client, 'api_key')
+            result['elapsed'] = round(time.time() - started, 2)
+            return result
 
         # 1) try cached session first
         cached = self._cached_session(email)
@@ -493,7 +521,12 @@ class FiveSimChecker:
 
     def check_accounts(self):
         set_log_context('main')
-        accounts = self.load_credentials()
+        if (self.api_key and self.credentials is None
+                and not self.credentials_file):
+            # API key identifies one account; no credentials file needed.
+            accounts = [('api-key', '')]
+        else:
+            accounts = self.load_credentials()
         if self.cache_only:
             before = len(accounts)
             accounts = [a for a in accounts if self._cached_session(a[0])]
@@ -522,7 +555,11 @@ class FiveSimChecker:
         log('')
         log(f"[*] Checking {total} 5sim account(s)...")
         log(f"[*] Threads: {self.threads}")
-        log(f"[*] Session cache: {self.use_cache} ({self.token_cache_path})")
+        if self.api_key:
+            log("[*] Auth: 5sim API key (Turnstile login skipped)")
+        else:
+            log(f"[*] Session cache: {self.use_cache} "
+                f"({self.token_cache_path})")
         if self.proxies:
             log(f"[*] Proxies: {len(self.proxies)} (assigned per worker)")
         else:
@@ -613,7 +650,7 @@ def check_accounts(accounts, *, threads=1, proxy=None, proxy_file=None,
                     turnstile_wait=40, cfsolve_timeout=120, timeout=30,
                     delay=0.0, rate_limit_wait=60, max_retries=2,
                     token_cache=None, use_cache=True, limit=None,
-                    cache_only=False):
+                    cache_only=False, api_key=None):
     """Check several 5sim accounts and return a list of result dicts.
 
     ``accounts`` may be an ``email:pass`` text file path, a JSON file with
@@ -635,19 +672,21 @@ def check_accounts(accounts, *, threads=1, proxy=None, proxy_file=None,
         cfsolve_timeout=cfsolve_timeout, timeout=timeout, delay=delay,
         rate_limit_wait=rate_limit_wait, max_retries=max_retries,
         token_cache=token_cache, use_cache=use_cache, limit=limit,
-        cache_only=cache_only)
+        cache_only=cache_only, api_key=api_key)
     return checker.check_accounts()
 
 
 def check_account(email, password, *, proxy=None, cfsolve_path=None,
                    turnstile_wait=40, cfsolve_timeout=120, timeout=30,
-                   on_result=None, token_cache=None, use_cache=True):
+                   on_result=None, token_cache=None, use_cache=True,
+                   api_key=None):
     """Check one 5sim account and return its result dict."""
     results = check_accounts(
         [(email, password)], threads=1, proxy=proxy, output_file=False,
         on_result=on_result, cfsolve_path=cfsolve_path,
         turnstile_wait=turnstile_wait, cfsolve_timeout=cfsolve_timeout,
-        timeout=timeout, token_cache=token_cache, use_cache=use_cache)
+        timeout=timeout, token_cache=token_cache, use_cache=use_cache,
+        api_key=api_key)
     if results:
         return results[0]
     return {'email': email, 'password': password, 'ok': False,
@@ -708,13 +747,18 @@ def main(argv=None):
                         default=env_bool('FIVESIM_CACHE_ONLY', False),
                         help='only check accounts that have a cached session '
                              '(never solves Turnstile for uncached ones)')
+    parser.add_argument(
+        '--api-key', default=env_str('FIVESIM_API_KEY'),
+        help='5sim API key (skips Turnstile; uses the API key for all '
+             'accounts in this run, or set FIVESIM_API_KEY)')
     args = parser.parse_args(argv)
 
     credentials_file = args.credentials_file or env_str(
         'FIVESIM_ACCOUNTS_FILE')
-    if not credentials_file:
+    if not credentials_file and not args.api_key:
         log("[!] credentials_file is required (argument or "
-            "FIVESIM_ACCOUNTS_FILE in .env)")
+            "FIVESIM_ACCOUNTS_FILE in .env), unless --api-key / "
+            "FIVESIM_API_KEY is set")
         sys.exit(1)
     if args.threads < 1 or args.threads > 10:
         log("Thread count must be between 1 and 10")
@@ -730,7 +774,7 @@ def main(argv=None):
         delay=args.delay, rate_limit_wait=args.rate_limit_wait,
         max_retries=args.max_retries, token_cache=args.token_cache,
         use_cache=args.use_cache, limit=args.limit,
-        cache_only=args.cache_only)
+        cache_only=args.cache_only, api_key=args.api_key)
     try:
         checker.check_accounts()
     except (FileNotFoundError, ValueError, RuntimeError) as e:

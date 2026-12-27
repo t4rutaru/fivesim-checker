@@ -2,6 +2,8 @@
 
 import os
 
+VERSION = '1.1.0'
+
 BASE_URL = 'https://5sim.net'
 LOGIN_URL = 'https://5sim.net/login'
 

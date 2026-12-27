@@ -1,4 +1,4 @@
-"""5sim web API client: CSRF, Turnstile, login and profile."""
+"""5sim API client: authentication, catalog, orders and purchases."""
 
 import requests
 from urllib.parse import quote
@@ -28,9 +28,14 @@ def requests_proxies(proxy):
 
 
 class FiveSimClient:
-    """HTTP client for the web session API of 5sim.net.
+    """HTTP client for the 5sim.net API.
 
-    The web login flow is:
+    Two authentication modes are supported:
+
+    **API key** (recommended): pass ``api_key=...``; authenticated requests
+    send ``Authorization: Bearer <api_key>``. No Turnstile solve is needed.
+
+    **Web session** (email + password):
       1. ``GET /v1/guest/csrf`` -> sets ``token`` and ``XSRF-TOKEN`` cookies
       2. solve Cloudflare Turnstile (cfsolve) for the login page
       3. ``POST /v1/guest/auth/login`` with
@@ -46,7 +51,7 @@ class FiveSimClient:
 
     def __init__(self, proxy=None, *, cfsolve_path=None, timeout=30,
                  turnstile_wait=40, cfsolve_timeout=120, session=None,
-                 user_agent=None, base_url=None):
+                 user_agent=None, base_url=None, api_key=None):
         self.base_url = (base_url or BASE_URL).rstrip('/')
         self.proxy = normalize_proxy_url(proxy) if proxy else None
         self.proxies = requests_proxies(self.proxy)
@@ -57,6 +62,7 @@ class FiveSimClient:
         self.session = session or requests.Session()
         self.session.headers.setdefault(
             'User-Agent', user_agent or self.DEFAULT_USER_AGENT)
+        self.api_key = (str(api_key).strip() if api_key else '') or None
         self.csrf_token = None
         self.jwt = None
         self.last_turnstile = None
@@ -163,15 +169,18 @@ class FiveSimClient:
     def profile(self, jwt=None):
         """Fetch the logged-in account profile from /v1/user/profile."""
         token = jwt or self.jwt
-        if not token:
-            raise ProfileError('not logged in (no JWT)')
+        if not token and not self.api_key:
+            raise ProfileError('not logged in (no JWT or API key)')
         xsrf = (self.session.cookies.get('XSRF-TOKEN')
                 or self.csrf_token or '')
+        headers = self._headers({'X-XSRF-TOKEN': xsrf},
+                                 referer=self.base_url + '/')
+        if self.api_key:
+            headers['Authorization'] = 'Bearer ' + self.api_key
         r = self.session.get(
             self.base_url + '/v1/user/profile',
-            headers=self._headers({'X-XSRF-TOKEN': xsrf},
-                                   referer=self.base_url + '/'),
-            cookies={'5sim-jwt': token},
+            headers=headers,
+            cookies={'5sim-jwt': token} if token else None,
             proxies=self.proxies, timeout=self.timeout)
         if r.status_code == 200:
             try:
@@ -199,8 +208,8 @@ class FiveSimClient:
         Returns parsed JSON (a dict with a "Data" list and "Total").
         """
         token = jwt or self.jwt
-        if not token:
-            raise ProfileError('not logged in (no JWT)')
+        if not token and not self.api_key:
+            raise ProfileError('not logged in (no JWT or API key)')
         xsrf = (self.session.cookies.get('XSRF-TOKEN')
                 or self.csrf_token or '')
         params = {'category': category or 'activation'}
@@ -212,12 +221,15 @@ class FiveSimClient:
             params['order'] = order
         if reverse is not None:
             params['reverse'] = reverse
+        headers = self._headers({'X-XSRF-TOKEN': xsrf},
+                                 referer=self.base_url + '/')
+        if self.api_key:
+            headers['Authorization'] = 'Bearer ' + self.api_key
         r = self.session.get(
             self.base_url + '/v1/user/orders',
-            headers=self._headers({'X-XSRF-TOKEN': xsrf},
-                                   referer=self.base_url + '/'),
-            cookies={'5sim-jwt': token}, params=params,
-            proxies=self.proxies, timeout=self.timeout)
+            headers=headers,
+            cookies={'5sim-jwt': token} if token else None,
+            params=params, proxies=self.proxies, timeout=self.timeout)
         if r.status_code == 200:
             try:
                 return r.json()
@@ -236,10 +248,13 @@ class FiveSimClient:
         token = jwt or self.jwt
         xsrf = (self.session.cookies.get('XSRF-TOKEN')
                 or self.csrf_token or '')
+        headers = self._headers({'X-XSRF-TOKEN': xsrf},
+                                 referer=self.base_url + '/')
+        if self.api_key:
+            headers['Authorization'] = 'Bearer ' + self.api_key
         r = self.session.get(
             self.base_url + '/v1/user/logout',
-            headers=self._headers({'X-XSRF-TOKEN': xsrf},
-                                   referer=self.base_url + '/'),
+            headers=headers,
             cookies={'5sim-jwt': token} if token else None,
             proxies=self.proxies, timeout=self.timeout)
         return r.status_code
@@ -250,18 +265,22 @@ class FiveSimClient:
         xsrf = (self.session.cookies.get('XSRF-TOKEN')
                 or self.csrf_token or '')
         headers = {'X-XSRF-TOKEN': xsrf}
+        if self.api_key:
+            headers['Authorization'] = 'Bearer ' + self.api_key
         if extra:
             headers.update(extra)
         return self._headers(headers, referer=self.base_url + '/')
 
     def _user_request(self, method, path, **kwargs):
-        """Authenticated request: session cookies + 5sim-jwt cookie + XSRF."""
-        if not self.jwt:
-            raise FiveSimError('not logged in (no JWT)')
+        """Authenticated request: API key or session cookies + JWT + XSRF."""
+        if not self.jwt and not self.api_key:
+            raise FiveSimError('not logged in (no JWT or API key)')
         extra_headers = kwargs.pop('headers', None)
         extra_cookies = kwargs.pop('cookies', None) or {}
         headers = self._auth_headers(extra_headers)
-        cookies = {'5sim-jwt': self.jwt}
+        cookies = {}
+        if self.jwt:
+            cookies['5sim-jwt'] = self.jwt
         cookies.update(extra_cookies)
         r = self.session.request(
             method, self.base_url + path, headers=headers, cookies=cookies,
@@ -272,12 +291,9 @@ class FiveSimClient:
                 retry_after=r.headers.get('Retry-After'), body=r.text)
         return r
 
-    def guest_prices(self, product):
-        """GET /v1/guest/prices?product=<product> (public)."""
-        if not product:
-            raise ValueError('product is required')
+    def _guest_get(self, path, *, what, params=None, allow_text=False):
         r = self.session.get(
-            self.base_url + '/v1/guest/prices', params={'product': product},
+            self.base_url + path, params=params or None,
             headers=self._headers(referer=self.base_url + '/'),
             proxies=self.proxies, timeout=self.timeout)
         if r.status_code == 429:
@@ -286,61 +302,86 @@ class FiveSimClient:
                 retry_after=r.headers.get('Retry-After'), body=r.text)
         if r.status_code != 200:
             raise FiveSimError(
-                f'guest prices failed: HTTP {r.status_code} '
+                f'{what} failed: HTTP {r.status_code} '
                 f'{self._short(r.text)}')
         try:
             return r.json()
         except ValueError:
+            if allow_text:
+                return r.text
             raise FiveSimError(
-                f'unexpected guest prices response: {self._short(r.text)}')
+                f'unexpected {what} response: {self._short(r.text)}')
+
+    def guest_prices(self, product=None, country=None):
+        """GET /v1/guest/prices (public).
+
+        Both filters are optional, matching 5sim's API:
+        ``?product=google``, ``?country=england``, both, or neither.
+        """
+        params = {}
+        if product:
+            params['product'] = product
+        if country:
+            params['country'] = country
+        return self._guest_get('/v1/guest/prices', what='guest prices',
+                                params=params)
 
     def guest_products(self, country='any', operator='any'):
         """GET /v1/guest/products/<country>/<operator> (public)."""
-        r = self.session.get(
-            self.base_url + f'/v1/guest/products/{country}/{operator}',
-            headers=self._headers(referer=self.base_url + '/'),
-            proxies=self.proxies, timeout=self.timeout)
-        if r.status_code == 429:
-            raise RateLimitError(
-                f'rate limited: {self._short(r.text)}', status=429,
-                retry_after=r.headers.get('Retry-After'), body=r.text)
-        if r.status_code != 200:
-            raise FiveSimError(
-                f'guest products failed: HTTP {r.status_code} '
-                f'{self._short(r.text)}')
-        try:
-            return r.json()
-        except ValueError:
-            return r.text
+        path = (f'/v1/guest/products/{quote(str(country), safe="")}/'
+                f'{quote(str(operator), safe="")}')
+        return self._guest_get(path, what='guest products',
+                                allow_text=True)
 
-    def buy_activation(self, service, country='any', operator='any', *,
-                        forwarding=None, number=None, reuse=None,
-                        voice=None, max_price=None, ref=None):
-        """Buy a number: GET /v1/user/buy/activation/<country>/<operator>/<service>.
+    def guest_countries(self):
+        """GET /v1/guest/countries (public): countries + operators."""
+        return self._guest_get('/v1/guest/countries', what='guest countries')
 
-        Returns the order dict on success, or a plain string such as
-        ``"no free phones"`` when 5sim answers 200 with that text.
+    def max_prices(self):
+        """GET /v1/user/max-prices: per-product maximum prices."""
+        r = self._user_request('GET', '/v1/user/max-prices')
+        if r.status_code == 200:
+            try:
+                return r.json()
+            except ValueError:
+                return (r.text or '').strip()
+        raise FiveSimError(
+            f'max-prices failed: HTTP {r.status_code} {self._short(r.text)}')
+
+    def buy_number(self, category, service, country='any', operator='any', *,
+                    forwarding=None, number=None, reuse=None, voice=None,
+                    max_price=None, ref=None):
+        """Buy a number of any category.
+
+        Calls ``GET /v1/user/buy/<category>/<country>/<operator>/<service>``.
+        ``category`` is ``"activation"`` or ``"hosting"``. Returns the order
+        dict on success, or a plain string such as ``"no free phones"``.
         Raises BuyError on HTTP errors.
         """
         if not service:
             raise ValueError('service (product) is required')
+        category = (category or 'activation').strip().lower()
+        if category not in ('activation', 'hosting'):
+            raise ValueError("category must be 'activation' or 'hosting'")
         country = (country or 'any').strip() or 'any'
         operator = (operator or 'any').strip() or 'any'
         params = {}
-        if forwarding is not None:
-            params['forwarding'] = 1 if forwarding else 0
-        if number:
-            params['number'] = str(number)
-        if reuse is not None:
-            params['reuse'] = 1 if reuse else 0
-        if voice is not None:
-            params['voice'] = 1 if voice else 0
-        if max_price is not None:
-            params['maxPrice'] = max_price
+        if category == 'activation':
+            if forwarding is not None:
+                params['forwarding'] = 1 if forwarding else 0
+            if number:
+                params['number'] = str(number)
+            if reuse is not None:
+                params['reuse'] = 1 if reuse else 0
+            if voice is not None:
+                params['voice'] = 1 if voice else 0
+            if max_price is not None:
+                params['maxPrice'] = max_price
         if ref:
             params['ref'] = ref
-        path = (f'/v1/user/buy/activation/{quote(country, safe="")}/'
-                f'{quote(operator, safe="")}/{quote(service, safe="")}')
+        path = (f'/v1/user/buy/{quote(category, safe="")}/'
+                f'{quote(country, safe="")}/{quote(operator, safe="")}/'
+                f'{quote(service, safe="")}')
         r = self._user_request('GET', path, params=params or None)
         if r.status_code == 200:
             text = (r.text or '').strip()
@@ -351,6 +392,20 @@ class FiveSimClient:
         raise BuyError(
             f'buy failed: HTTP {r.status_code} {self._short(r.text)}',
             status=r.status_code, body=r.text)
+
+    def buy_activation(self, service, country='any', operator='any', *,
+                        forwarding=None, number=None, reuse=None,
+                        voice=None, max_price=None, ref=None):
+        """Buy an activation number (see :meth:`buy_number`)."""
+        return self.buy_number(
+            'activation', service, country, operator,
+            forwarding=forwarding, number=number, reuse=reuse, voice=voice,
+            max_price=max_price, ref=ref)
+
+    def buy_hosting(self, service, country='any', operator='any', *,
+                     ref=None):
+        """Buy a hosting number (see :meth:`buy_number`)."""
+        return self.buy_number('hosting', service, country, operator, ref=ref)
 
     def _order_action(self, action, order_id, allow_text=True):
         if order_id in (None, ''):
